@@ -1,8 +1,14 @@
 local PRESETS = {
     { id = "x3",  health = 3,  damage = 1.5 },
     { id = "x10", health = 10, damage = 2.5 },
-    { id = "x40", health = 40, damage = 5.0 },
 }
+
+-- The game stops loading (fatal "No allocator set in BaseDynamicArray") once more templates carry these components.
+local TEMPLATE_LIMITS = {
+    ["keen::ecs::Actor"] = 999,
+    ["keen::ecs::ClientNoBuildZone"] = 800,
+}
+local templateCount = {}
 
 local BASES = {
     "Enemy_LizardpeopleDrak01_Melee_Spear",
@@ -125,9 +131,14 @@ if templates ~= nil then
             local name = str(try(function() return data.name end))
             local faction, boss, hasHealth = "", false, false
             local nameRefs = {}
+            local limited = {}
             pcall(function()
                 for _, c in ipairs(data.components) do
                     local ct = str(c.type)
+                    if TEMPLATE_LIMITS[ct] ~= nil and not limited[ct] then
+                        limited[ct] = true
+                        templateCount[ct] = (templateCount[ct] or 0) + 1
+                    end
                     if ct == "keen::ecs::Faction" then
                         faction = str(try(function() return c.value.faction end))
                     elseif ct == "keen::ecs::Health" then
@@ -143,7 +154,7 @@ if templates ~= nil then
                 end
             end)
             if HOSTILE[faction] and hasHealth then
-                local row = { name = name, guid = str(res.guid), faction = faction, boss = boss, preset = "", res = res, nameRefs = nameRefs }
+                local row = { name = name, guid = str(res.guid), faction = faction, boss = boss, preset = "", res = res, nameRefs = nameRefs, limited = limited }
                 rows[#rows + 1] = row
                 if byName[name] == nil then byName[name] = row end
             end
@@ -196,18 +207,28 @@ local function variantGuid(base, index, marker)
     return string.format("%s-%s-%s-%04x-%s", a, b, marker or "4182", index, e)
 end
 
-local created, failed = 0, 0
+local created, failed, skipped = 0, 0, 0
 local errors = {}
 local variants = {}
 
-for _, baseName in ipairs(BASES) do
-    local base = byName[baseName]
-    if base ~= nil then
-        for index, preset in ipairs(PRESETS) do
+local function hasRoom(limited)
+    for ct in pairs(limited) do
+        if (templateCount[ct] or 0) >= TEMPLATE_LIMITS[ct] then return false end
+    end
+    return true
+end
+
+for index, preset in ipairs(PRESETS) do
+    for _, baseName in ipairs(BASES) do
+        local base = byName[baseName]
+        if base ~= nil and not hasRoom(base.limited) then
+            skipped = skipped + 1
+        elseif base ~= nil then
             local guid = variantGuid(base.guid, index)
             local ok, err = pcall(function()
                 if guid == nil then error("bad guid") end
                 if existingGuid[string.lower(guid)] then return end
+                for ct in pairs(base.limited) do templateCount[ct] = templateCount[ct] + 1 end
                 local source = base.res.data
                 local copy = game.assets.create_resource(source, "keen::ecs::TemplateResource", guid, 0)
                 local data = copy.data
@@ -235,6 +256,9 @@ for _, baseName in ipairs(BASES) do
 end
 
 trace("variants done " .. created .. "/" .. failed)
+if skipped > 0 then
+    print(string.format("[m182-spawn-variants] ERROR: %d variants not created: the game allows at most %d actor templates (now %d)", skipped, TEMPLATE_LIMITS["keen::ecs::Actor"], templateCount["keen::ecs::Actor"] or 0))
+end
 table.sort(rows, function(a, b)
     if a.faction ~= b.faction then return a.faction < b.faction end
     return a.name < b.name

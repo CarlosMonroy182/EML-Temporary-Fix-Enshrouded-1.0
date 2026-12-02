@@ -778,6 +778,11 @@ unsafe extern "win64" fn stub_pay_costs() {
 
 const GATHER_BEFORE: [u8; 13] = [0x4c, 0x89, 0x65, 0xb0, 0x48, 0x8d, 0x4d, 0x80, 0x44, 0x89, 0x65, 0xb8, 0xe8];
 const GATHER_AFTER: [u8; 17] = [0x84, 0xc0, 0x0f, 0x84, 0xce, 0x00, 0x00, 0x00, 0x45, 0x84, 0xed, 0x0f, 0x84, 0xd1, 0x00, 0x00, 0x00];
+const GATHER_BEFORE_1313305: [u8; 20] = [
+    0x85, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc7, 0x85, 0x98, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe8,
+];
+const GATHER_AFTER_1313305: [u8; 17] = [0x84, 0xc0, 0x0f, 0x84, 0xf9, 0x00, 0x00, 0x00, 0x40, 0x84, 0xf6, 0x0f, 0x84, 0xf8, 0x00, 0x00, 0x00];
+const GATHER_PATTERNS: [(&[u8], &[u8]); 2] = [(&GATHER_BEFORE, &GATHER_AFTER), (&GATHER_BEFORE_1313305, &GATHER_AFTER_1313305)];
 
 static GATHER_SITES: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
 
@@ -789,12 +794,14 @@ fn is_gather_site(caller: usize) -> bool {
             return *known;
         }
     }
-    let matches = (|| {
-        let before = super::spawn_probe::read_bytes(caller.checked_sub(GATHER_BEFORE.len() + 4)?, GATHER_BEFORE.len())?;
-        let after = super::spawn_probe::read_bytes(caller, GATHER_AFTER.len())?;
-        Some(before == GATHER_BEFORE && after == GATHER_AFTER)
-    })()
-    .unwrap_or(false);
+    let matches = GATHER_PATTERNS.iter().any(|(want_before, want_after)| {
+        (|| {
+            let before = super::spawn_probe::read_bytes(caller.checked_sub(want_before.len() + 4)?, want_before.len())?;
+            let after = super::spawn_probe::read_bytes(caller, want_after.len())?;
+            Some(before == *want_before && after == *want_after)
+        })()
+        .unwrap_or(false)
+    });
     if let Ok(mut seen) = GATHER_SITES.try_lock() {
         if seen.len() < 64 {
             seen.push((caller, matches));
@@ -1424,6 +1431,12 @@ mod gather_site_tests {
         other[0] = 0x4d;
         let caller = other.as_ptr() as usize + GATHER_BEFORE.len() + 4;
         assert!(!is_gather_site(caller));
+        let mut code = Vec::new();
+        code.extend_from_slice(&GATHER_BEFORE_1313305);
+        code.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        code.extend_from_slice(&GATHER_AFTER_1313305);
+        let caller = code.as_ptr() as usize + GATHER_BEFORE_1313305.len() + 4;
+        assert!(is_gather_site(caller));
     }
 }
 

@@ -393,15 +393,51 @@ fn slot_key(slot: &[u8]) -> Option<String> {
 
 struct Who {
     account: Option<String>,
+    steam: Option<String>,
+    name: Option<String>,
     admin: bool,
+}
+
+const LOG_TAIL: u64 = 2 * 1024 * 1024;
+
+/// The Steam id the server's own log gives the peer of this player: `[online] Added peer 0(1) (steamid:765...)`.
+fn steam_in_log(text: &str, player: u32) -> Option<String> {
+    let slot = player & 0x3f;
+    let mut found = None;
+    for line in text.lines() {
+        let Some(rest) = line.split("Added peer ").nth(1) else { continue };
+        let (Some(open), Some(close)) = (rest.find('('), rest.find(')')) else { continue };
+        if open >= close || rest[open + 1..close].trim().parse::<u32>().ok() != Some(slot) {
+            continue;
+        }
+        let Some(tag) = rest[close..].split("(steamid:").nth(1) else { continue };
+        let digits: String = tag.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if (15..=20).contains(&digits.len()) {
+            found = Some(format!("steamid:{digits}"));
+        }
+    }
+    found
+}
+
+fn steam_from_server_log(player: u32) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(std::env::current_dir().ok()?.join("logs").join("enshrouded_server.log")).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL))).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    steam_in_log(&String::from_utf8_lossy(&bytes), player)
 }
 
 fn who_is(player: u32) -> Who {
     let slot = table::slot_dump(player);
     let admin = slot.as_ref().and_then(|s| s.get(roster::SLOT_PERMISSIONS)).map(|p| roster::is_admin(*p)).unwrap_or(false);
-    let steam = table::entries().into_iter().find(|e| e.client == player).and_then(|e| e.id);
-    let account = steam.or_else(|| slot.as_deref().and_then(slot_key));
-    Who { account, admin }
+    let entry = table::entries().into_iter().find(|e| e.client == player);
+    let name = entry.as_ref().and_then(|e| e.name.clone());
+    let platform = entry.and_then(|e| e.id);
+    let steam = platform.clone().filter(|id| id.starts_with("steamid:")).or_else(|| steam_from_server_log(player));
+    let account = platform.or_else(|| slot.as_deref().and_then(slot_key));
+    Who { account, steam, name, admin }
 }
 
 /// Two players online at once with the same account value mean the value does not identify accounts.
@@ -424,12 +460,19 @@ fn allow_path() -> Option<std::path::PathBuf> {
     Some(std::env::current_dir().ok()?.join("m182_guard_allow.txt"))
 }
 
-/// The allow list is read when a character joins: one account value or character id per line, `#` starts a comment.
-fn allowed(account: Option<&str>, id: &[u8; 16]) -> bool {
+/// The allow list is read when a character joins: one account value, Steam id or character id per line, `#` starts a comment.
+fn allowed(account: Option<&str>, steam: Option<&str>, id: &[u8; 16]) -> bool {
     let Some(text) = allow_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return false };
+    allow_text_matches(&text, account, steam, id)
+}
+
+fn allow_text_matches(text: &str, account: Option<&str>, steam: Option<&str>, id: &[u8; 16]) -> bool {
     let id = hex(id);
+    let steam_digits = steam.map(|s| s.trim_start_matches("steamid:"));
     text.lines().filter_map(|l| l.split('#').next()?.split_whitespace().next()).any(|entry| {
-        entry.eq_ignore_ascii_case(&id) || account.map(|a| a.eq_ignore_ascii_case(entry)).unwrap_or(false)
+        entry.eq_ignore_ascii_case(&id)
+            || account.map(|a| a.eq_ignore_ascii_case(entry)).unwrap_or(false)
+            || steam_digits.map(|d| d == entry.trim_start_matches("steamid:")).unwrap_or(false)
     })
 }
 
@@ -475,7 +518,7 @@ enum Decision {
 fn decide(player: u32, id: &[u8; 16], character: &[u8]) -> Decision {
     let who = who_is(player);
     let account = who.account.as_deref();
-    if allowed(account, id) {
+    if allowed(account, who.steam.as_deref(), id) {
         return Decision::Allow("on the allow list".into());
     }
     if cfg().admins_exempt && who.admin {
@@ -538,9 +581,11 @@ extern "win64" fn probe(_out: usize, obj: usize) {
         Decision::Refuse(why) => {
             let who = who_is(player);
             log(&format!(
-                "{}: player {player}, account {}, character {}: {why}. To let this player in, add the account or the character to m182_guard_allow.txt",
+                "{}: player {player} ({}), account {}, steam {}, character {}: {why}. To let this player in, add the Steam id, the account or the character to m182_guard_allow.txt",
                 if enforce { "REFUSED" } else { "WOULD REFUSE" },
+                who.name.as_deref().unwrap_or("name unknown"),
                 who.account.as_deref().unwrap_or("unknown"),
+                who.steam.as_deref().map(|s| s.trim_start_matches("steamid:")).unwrap_or("unknown"),
                 hex(&id)
             ));
             if enforce {
@@ -752,6 +797,31 @@ mod tests {
         slot[72] = 5;
         assert_ne!(slot_key(&slot).unwrap(), key);
         assert!(slot_key(&vec![0u8; 0x148]).is_none());
+    }
+
+    #[test]
+    fn the_steam_id_of_a_player_comes_from_the_server_log() {
+        let log = "[I 00:01:48,300] [online] Added peer 0(1) (steamid:76561199474170255)
+[I 00:02:00,100] [online] Added peer 1(2) (steamid:76561198157071264)
+[I 00:03:00,100] [online] Added peer 0(3) (90297972316897297)
+";
+        assert_eq!(steam_in_log(log, 65).as_deref(), Some("steamid:76561199474170255"));
+        assert_eq!(steam_in_log(log, 66).as_deref(), Some("steamid:76561198157071264"));
+        assert_eq!(steam_in_log(log, 67), None);
+    }
+
+    #[test]
+    fn the_allow_list_takes_a_bare_steam_id() {
+        let list = "# comment
+b55cd65c1cda8d7900e23b6fa407c10c
+76561198157071264
+";
+        let id = [1u8; 16];
+        assert!(allow_text_matches(list, Some("uid:00"), Some("steamid:76561198157071264"), &id));
+        assert!(allow_text_matches("steamid:76561198157071264", None, Some("steamid:76561198157071264"), &id));
+        assert!(!allow_text_matches(list, Some("uid:00"), Some("steamid:76561199474170255"), &id));
+        assert!(!allow_text_matches(list, Some("uid:00"), None, &id));
+        assert!(allow_text_matches(list, None, None, &parse_id("b55cd65c1cda8d7900e23b6fa407c10c").unwrap()));
     }
 
     #[test]
