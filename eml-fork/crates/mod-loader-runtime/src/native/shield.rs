@@ -24,9 +24,63 @@ const HASH_USED_ITEM: u32 = 0x0b02_361d;
 const HASH_HEALTH: u32 = 0xdc10_1091;
 const HASH_COMBAT_FLAGS: u32 = 0x8cf9_8906;
 const HASH_DISABLE_DESTRUCTIBLE: u32 = 0xd169_6237;
-static COMBAT_FLAGS_IMMUNE: [u8; 12] = [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
 static DISABLE_DESTRUCTIBLE: [u8; 1] = [0];
-const COMBAT_FLAGS_SIZE: usize = 12;
+
+/// `CombatFlags` as the installed game defines it (it grew from 12 to 13 bytes in build 1313305): its size and
+/// the value protected objects get (immune, can block, can be backstabbed).
+struct CombatLayout {
+    immune: Vec<u8>,
+}
+
+impl CombatLayout {
+    fn size(&self) -> usize {
+        self.immune.len()
+    }
+}
+
+static COMBAT_LAYOUT: std::sync::OnceLock<Option<CombatLayout>> = std::sync::OnceLock::new();
+
+/// Reads the layout from the type list EML extracts from the running executable (`.cache/types.json`).
+fn combat_layout_from(types: &str) -> Option<CombatLayout> {
+    let root: serde_json::Value = serde_json::from_str(types).ok()?;
+    let ty = root.get("types")?.as_array()?.iter().find(|t| t.get("qualifiedName").and_then(|n| n.as_str()) == Some("keen::ecs::CombatFlags"))?;
+    let size = ty.get("size")?.as_u64()? as usize;
+    let fields = ty.get("structFields")?.as_object()?;
+    if size == 0 || size > 64 {
+        return None;
+    }
+    let mut immune = vec![0u8; size];
+    for (name, required) in [("immune", true), ("canBlock", false), ("canBeBackstabbed", false)] {
+        match fields.get(name).and_then(|f| f.get("dataOffset")).and_then(|o| o.as_u64()).map(|o| o as usize) {
+            Some(at) if at < size => immune[at] = 1,
+            _ if required => return None,
+            _ => {}
+        }
+    }
+    (immune[0] == 1).then_some(CombatLayout { immune })
+}
+
+fn combat_layout() -> Option<&'static CombatLayout> {
+    COMBAT_LAYOUT
+        .get_or_init(|| {
+            let found = std::env::current_dir()
+                .ok()
+                .and_then(|dir| std::fs::read_to_string(dir.join(".cache").join("types.json")).ok())
+                .and_then(|text| combat_layout_from(&text));
+            #[cfg(test)]
+            let found = found.or(Some(CombatLayout { immune: vec![1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1] }));
+            match &found {
+                Some(l) => log(&format!("object shield: CombatFlags is {} bytes in this game version", l.size())),
+                None => log("object shield: ERROR the size of CombatFlags in this game version is unknown (.cache/types.json); objects are not made immune to hits"),
+            }
+            found
+        })
+        .as_ref()
+}
+
+fn combat_size() -> usize {
+    combat_layout().map(|l| l.size()).unwrap_or(usize::MAX)
+}
 const IMMUNE_MAX: usize = 50_000;
 const TRANSFORM_SIZE: usize = 56;
 const DESTRUCTIBLE_SIZE: usize = 2;
@@ -609,7 +663,7 @@ fn protection(p: &spawner::Placement, slots: &Slots) -> (bool, bool) {
     let immune = slots
         .combat
         .and_then(|index| spawner::component_address(p, index))
-        .filter(|(_, size)| *size == COMBAT_FLAGS_SIZE)
+        .filter(|(_, size)| *size == combat_size())
         .and_then(|(addr, _)| read_bytes(addr, 1))
         .is_some_and(|b| b.first() == Some(&1));
     (disable, immune)
@@ -626,13 +680,13 @@ fn take_immunity_off(p: &spawner::Placement, slots: &Slots, id: u32) -> bool {
         return false;
     }
     let Some((addr, size)) = slots.combat.and_then(|index| spawner::component_address(p, index)) else { return false };
-    size == COMBAT_FLAGS_SIZE && spawner::write_bytes(addr, &[0])
+    size == combat_size() && spawner::write_bytes(addr, &[0])
 }
 
 /// An object that already stands and has a `CombatFlags` of its own can be made immune where it is.
 fn make_immune_in_place(p: &spawner::Placement, slots: &Slots, id: u32) -> bool {
     let Some((addr, size)) = slots.combat.and_then(|index| spawner::component_address(p, index)) else { return false };
-    if size != COMBAT_FLAGS_SIZE || !spawner::write_bytes(addr, &[1]) {
+    if size != combat_size() || !spawner::write_bytes(addr, &[1]) {
         return false;
     }
     immune_set(|set| {
@@ -953,14 +1007,16 @@ fn early() {
     let zones = std::fs::read_to_string(dir.join(super::groups::ZONES_FILE)).map(|t| super::groups::parse_zones(&t)).unwrap_or_default();
     set_zones(&dir, &zones);
     SWEEP_WANTED.store(false, Ordering::SeqCst);
+    combat_layout();
 }
 
 /// The components a protected object is created with, when the creation request can carry them.
 fn protection_entries(manager: usize, entries: &[u8], count: usize) -> Vec<(u32, usize, usize)> {
     let mut extra = Vec::new();
+    let combat = if IMMUNE.load(Ordering::Relaxed) { combat_layout() } else { None };
     let wanted = [
         (DISABLE.load(Ordering::Relaxed), HASH_DISABLE_DESTRUCTIBLE, DISABLE_DESTRUCTIBLE.as_ptr() as usize, DISABLE_DESTRUCTIBLE.len()),
-        (IMMUNE.load(Ordering::Relaxed), HASH_COMBAT_FLAGS, COMBAT_FLAGS_IMMUNE.as_ptr() as usize, COMBAT_FLAGS_IMMUNE.len()),
+        (combat.is_some(), HASH_COMBAT_FLAGS, combat.map(|l| l.immune.as_ptr() as usize).unwrap_or(0), combat.map(|l| l.size()).unwrap_or(0)),
     ];
     for (on, hash, data, size) in wanted {
         if !on || entry(entries, hash, 0).is_some() || count + extra.len() >= MAX_ENTRIES {
@@ -1110,6 +1166,16 @@ pub fn after(seen: Option<Seen>, manager: usize, entity: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn combat_flags_follow_the_installed_game() {
+        let old = r#"{"types":[{"qualifiedName":"keen::ecs::CombatFlags","size":12,"structFields":{"immune":{"dataOffset":0},"canBlock":{"dataOffset":3},"ignoreAoE":{"dataOffset":10},"canBeBackstabbed":{"dataOffset":11}}}]}"#;
+        let new = r#"{"types":[{"qualifiedName":"keen::ecs::CombatFlags","size":13,"structFields":{"immune":{"dataOffset":0},"canBlock":{"dataOffset":3},"ignorePassiveEffects":{"dataOffset":11},"canBeBackstabbed":{"dataOffset":12}}}]}"#;
+        assert_eq!(combat_layout_from(old).unwrap().immune, vec![1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(combat_layout_from(new).unwrap().immune, vec![1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(combat_layout_from(r#"{"types":[]}"#).is_none());
+        assert!(combat_layout_from("not json").is_none());
+    }
+
     use super::*;
 
     fn area(name: &str, x: f64, z: f64, radius: f64) -> Area {
@@ -1415,7 +1481,7 @@ mod tests {
                 put(DIS, &[0u8], &mut def, &mut chunk);
             }
             if let Some(immune) = combat {
-                let mut flags = COMBAT_FLAGS_IMMUNE;
+                let mut flags = combat_layout().unwrap().immune.clone();
                 flags[0] = immune;
                 put(CB, &flags, &mut def, &mut chunk);
             }
@@ -1637,7 +1703,7 @@ mod tests {
         assert_eq!(&list[..2 * ENTRY], &entries[..]);
         assert_eq!((u32_at(&list, 2 * ENTRY), u64_at(&list, 2 * ENTRY + 16)), (HASH_DISABLE_DESTRUCTIBLE, 1));
         assert_eq!((u32_at(&list, 3 * ENTRY), u64_at(&list, 3 * ENTRY + 16)), (HASH_COMBAT_FLAGS, 12));
-        assert_eq!(read_bytes(u64_at(&list, 3 * ENTRY + 8) as usize, 12).unwrap(), COMBAT_FLAGS_IMMUNE.to_vec());
+        assert_eq!(read_bytes(u64_at(&list, 3 * ENTRY + 8) as usize, 12).unwrap(), combat_layout().unwrap().immune);
         let fresh = w.entity_with(30, Some((110.0, 110.0)), Some(TORCH), Some(10), None, true, Some(1));
         let before_count = PROTECTED_NOW.load(Ordering::Relaxed);
         after(Some(seen2), w.at(), 30);
