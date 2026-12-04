@@ -401,8 +401,9 @@ struct Who {
 const LOG_TAIL: u64 = 2 * 1024 * 1024;
 
 /// The Steam id the server's own log gives the peer of this player: `[online] Added peer 0(1) (steamid:765...)`.
+/// The number in brackets is the machine, `Machine '1'` in the log: the player's slot plus one.
 fn steam_in_log(text: &str, player: u32) -> Option<String> {
-    let slot = player & 0x3f;
+    let slot = (player & 0x3f) + 1;
     let mut found = None;
     for line in text.lines() {
         let Some(rest) = line.split("Added peer ").nth(1) else { continue };
@@ -805,9 +806,10 @@ mod tests {
 [I 00:02:00,100] [online] Added peer 1(2) (steamid:76561198157071264)
 [I 00:03:00,100] [online] Added peer 0(3) (90297972316897297)
 ";
-        assert_eq!(steam_in_log(log, 65).as_deref(), Some("steamid:76561199474170255"));
-        assert_eq!(steam_in_log(log, 66).as_deref(), Some("steamid:76561198157071264"));
-        assert_eq!(steam_in_log(log, 67), None);
+        assert_eq!(steam_in_log(log, 64).as_deref(), Some("steamid:76561199474170255"));
+        assert_eq!(steam_in_log(log, 129).as_deref(), Some("steamid:76561198157071264"));
+        assert_eq!(steam_in_log(log, 194), None);
+        assert_eq!(steam_in_log(log, 960).as_deref(), Some("steamid:76561199474170255"));
     }
 
     #[test]
