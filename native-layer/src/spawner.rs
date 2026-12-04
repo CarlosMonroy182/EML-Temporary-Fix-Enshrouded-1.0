@@ -53,7 +53,87 @@ const GUID_PLAYER: [u8; 16] = [0xd6, 0x66, 0xdb, 0xc3, 0xa5, 0x89, 0x6c, 0x4a, 0
 const HASH_CURRENT_TRANSFORM: u32 = 0x027a_c564;
 const HASH_OVERRIDE_LEVEL: u32 = 0xa21e_7ee7;
 const HASH_PICKUP_ITEM: u32 = 0x0877_5a90;
-const PICKUP_ITEM_SIZE: usize = 28;
+
+/// `PickupItem` as the installed game defines it: 28 bytes with the numeric item id up to 1313305, 20 bytes
+/// (item reference, one-byte level) since 1317040.
+#[derive(Debug, PartialEq)]
+struct PickupLayout {
+    size: usize,
+    item_id: Option<usize>,
+    item: usize,
+    level: (usize, usize),
+    rarity: usize,
+    amount: usize,
+}
+
+impl PickupLayout {
+    fn encode(&self, g: &GiveSpec) -> Vec<u8> {
+        let mut b = vec![0u8; self.size];
+        if let Some(at) = self.item_id {
+            b[at..at + 4].copy_from_slice(&g.item.to_le_bytes());
+        }
+        b[self.item..self.item + 16].copy_from_slice(&g.guid);
+        let (at, len) = self.level;
+        b[at..at + len].copy_from_slice(&g.level.min(if len == 1 { 255 } else { u32::MAX }).to_le_bytes()[..len]);
+        b[self.rarity] = g.rarity as u8;
+        b[self.amount..self.amount + 2].copy_from_slice(&(compensated_amount(g.amount) as u16).to_le_bytes());
+        b
+    }
+
+    fn level_of(&self, b: &[u8]) -> u32 {
+        let (at, len) = self.level;
+        let mut v = [0u8; 4];
+        v[..len].copy_from_slice(&b[at..at + len]);
+        u32::from_le_bytes(v)
+    }
+}
+
+fn pickup_layout_from(types: &str) -> Option<PickupLayout> {
+    let root: serde_json::Value = serde_json::from_str(types).ok()?;
+    let list = root.get("types")?.as_array()?;
+    let ty = list.iter().find(|t| t.get("qualifiedName").and_then(|n| n.as_str()) == Some("keen::ecs::PickupItem"))?;
+    let size = ty.get("size")?.as_u64()? as usize;
+    let fields = ty.get("structFields")?.as_object()?;
+    let field = |name: &str, len: usize| -> Option<(usize, usize)> {
+        let f = fields.get(name)?;
+        let at = f.get("dataOffset")?.as_u64()? as usize;
+        let len = match len {
+            0 => list.get(f.get("type")?.as_u64()? as usize)?.get("size")?.as_u64()? as usize,
+            n => n,
+        };
+        (at + len <= size).then_some((at, len))
+    };
+    let level = field("level", 0).filter(|(_, len)| *len == 1 || *len == 4)?;
+    Some(PickupLayout {
+        size,
+        item_id: match fields.get("itemId") {
+            Some(_) => Some(field("itemId", 4)?.0),
+            None => None,
+        },
+        item: field("item", 16)?.0,
+        level,
+        rarity: field("rarity", 1)?.0,
+        amount: field("pickupAmount", 2)?.0,
+    })
+}
+
+static PICKUP_LAYOUT: OnceLock<Option<PickupLayout>> = OnceLock::new();
+
+fn pickup_layout() -> Option<&'static PickupLayout> {
+    PICKUP_LAYOUT
+        .get_or_init(|| {
+            let found = std::env::current_dir()
+                .ok()
+                .and_then(|dir| std::fs::read_to_string(dir.join(".cache").join("types.json")).ok())
+                .and_then(|text| pickup_layout_from(&text));
+            match &found {
+                Some(l) => log(&format!("delivery: PickupItem is {} bytes in this game version", l.size)),
+                None => log("delivery: ERROR the layout of PickupItem in this game version is unknown (.cache/types.json); items cannot be dropped"),
+            }
+            found
+        })
+        .as_ref()
+}
 
 const TRANSFORM_SIZE: usize = 56;
 pub(super) const COMPONENT_SLOTS: usize = 640;
@@ -1943,16 +2023,17 @@ fn spawn_now(manager: usize) {
             }
         }
 
-        let mut pickup = [0u8; PICKUP_ITEM_SIZE];
-        if let Some(g) = &give {
-            pickup[0..4].copy_from_slice(&g.item.to_le_bytes());
-            pickup[4..20].copy_from_slice(&g.guid);
-            pickup[20..24].copy_from_slice(&g.level.to_le_bytes());
-            pickup[24] = g.rarity as u8;
-            pickup[26..28].copy_from_slice(&(compensated_amount(g.amount) as u16).to_le_bytes());
+        let pickup = match &give {
+            Some(g) => match pickup_layout() {
+                Some(layout) => layout.encode(g),
+                None => return,
+            },
+            None => Vec::new(),
+        };
+        if give.is_some() {
             write_u32(&mut entries.0, 24, HASH_PICKUP_ITEM);
             write_u64(&mut entries.0, 32, pickup.as_ptr() as u64);
-            write_u64(&mut entries.0, 40, PICKUP_ITEM_SIZE as u64);
+            write_u64(&mut entries.0, 40, pickup.len() as u64);
         }
 
         let mut desc = Block([0u8; 0x100]);
@@ -3587,18 +3668,19 @@ fn verify_pickup(manager: usize, id: u32, g: &GiveSpec) {
         log(&format!("delivery: entity {id} not readable"));
         return;
     };
+    let Some(layout) = pickup_layout() else { return };
     for slot in &slots {
-        if slot.stride != PICKUP_ITEM_SIZE {
+        if slot.stride != layout.size {
             continue;
         }
         let Some(b) = read_bytes(slot.addr, slot.stride) else { continue };
-        if b.len() >= PICKUP_ITEM_SIZE && u32_at(&b, 0) == g.item {
+        if b.len() >= layout.size && b[layout.item..layout.item + 16] == g.guid {
             log(&format!(
                 "delivery: item {} placed (level {} rarity {} amount {})",
                 g.item,
-                u32_at(&b, 20),
-                b[24],
-                u16::from_le_bytes([b[26], b[27]])
+                layout.level_of(&b),
+                b[layout.rarity],
+                u16::from_le_bytes([b[layout.amount], b[layout.amount + 1]])
             ));
             return;
         }
@@ -5280,5 +5362,33 @@ mod shared_seq_tests {
         assert_eq!(shared_seq_of("[M182S#345 zones 1/2 abcd] xyz"), Some(345));
         assert_eq!(shared_seq_of("[M182#12] 1=a"), None);
         assert_eq!(shared_seq_of("hello"), None);
+    }
+}
+
+#[cfg(test)]
+mod pickup_tests {
+    use super::*;
+
+    const OLD: &str = r#"{"types":[{"qualifiedName":"keen::uint32","size":4},{"qualifiedName":"keen::uint8","size":1},{"qualifiedName":"keen::ecs::PickupItem","size":28,"structFields":{"itemId":{"dataOffset":0,"type":0},"item":{"dataOffset":4,"type":0},"level":{"dataOffset":20,"type":0},"rarity":{"dataOffset":24,"type":1},"pickupAmount":{"dataOffset":26,"type":0}}}]}"#;
+    const NEW: &str = r#"{"types":[{"qualifiedName":"keen::uint32","size":4},{"qualifiedName":"keen::uint8","size":1},{"qualifiedName":"keen::ecs::PickupItem","size":20,"structFields":{"item":{"dataOffset":0,"type":0},"level":{"dataOffset":16,"type":1},"rarity":{"dataOffset":17,"type":1},"pickupAmount":{"dataOffset":18,"type":0}}}]}"#;
+
+    #[test]
+    fn pickup_follows_the_installed_game() {
+        let g = GiveSpec { item: 0x0102_0304, level: 300, rarity: 3, amount: 1, guid: [7; 16] };
+        let old = pickup_layout_from(OLD).unwrap();
+        let b = old.encode(&g);
+        assert_eq!(b.len(), 28);
+        assert_eq!(u32_at(&b, 0), 0x0102_0304);
+        assert_eq!(&b[4..20], &[7; 16]);
+        assert_eq!((old.level_of(&b), b[24]), (300, 3));
+        let new = pickup_layout_from(NEW).unwrap();
+        assert_eq!(new, PickupLayout { size: 20, item_id: None, item: 0, level: (16, 1), rarity: 17, amount: 18 });
+        let b = new.encode(&g);
+        assert_eq!(b.len(), 20);
+        assert_eq!(&b[0..16], &[7; 16]);
+        assert_eq!((new.level_of(&b), b[17]), (255, 3));
+        assert_eq!(u16::from_le_bytes([b[18], b[19]]), compensated_amount(1) as u16);
+        assert!(pickup_layout_from(r#"{"types":[]}"#).is_none());
+        assert!(pickup_layout_from("not json").is_none());
     }
 }
